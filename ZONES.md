@@ -1,16 +1,18 @@
-# Dokumentasi Sistem Scoring Seller — Digiflazz Product Manager
+# Dokumentasi Zone Management — Digiflazz Product Manager
 
 ## Daftar Isi
 
 1. [Pendahuluan](#1-pendahuluan)
-2. [Arsitektur & Alur Proses](#2-arsitektur--alur-proses)
-3. [Tahap 1: Filtering (Pra-Scoring)](#3-tahap-1-filtering-pra-scoring)
-4. [Tahap 2: Scoring (Penilaian)](#4-tahap-2-scoring-penilaian)
-5. [Tahap 3: Ranking & Seleksi](#5-tahap-3-ranking--seleksi)
-6. [Konfigurasi Lengkap](#6-konfigurasi-lengkap)
-7. [Contoh Kalkulasi](#7-contoh-kalkulasi)
-8. [Dasar Penentuan Bobot](#8-dasar-penentuan-bobot)
-9. [Referensi Kode Sumber](#9-referensi-kode-sumber)
+2. [Konsep & Terminologi](#2-konsep--terminologi)
+3. [Database Schema](#3-database-schema)
+4. [Zone Rules](#4-zone-rules)
+5. [Zone Groups](#5-zone-groups)
+6. [Zone Assignments](#6-zone-assignments)
+7. [Zone-Aware Seller Selection](#7-zone-aware-seller-selection)
+8. [API Endpoints](#8-api-endpoints)
+9. [Dashboard UI](#9-dashboard-ui)
+10. [Contoh Penggunaan](#10-contoh-penggunaan)
+11. [Referensi Kode Sumber](#11-referensi-kode-sumber)
 
 ---
 
@@ -18,589 +20,623 @@
 
 ### Tujuan
 
-Sistem scoring bertujuan untuk memilih **seller terbaik** secara otomatis dari daftar seller yang tersedia di marketplace Digiflazz. Pemilihan dilakukan berdasarkan kombinasi faktor: harga, tipe koneksi, SLA (kecepatan proses), dan ketersediaan stok.
+Zone Management memungkinkan pembagian seller berdasarkan zona (geografis, regional, atau kriteria lain) untuk produk-produk yang memiliki **product_id dasar yang sama** (sibling products). Setiap sibling product di-assign ke zona tertentu, dan hanya seller yang cocok dengan zona tersebut yang bisa dipilih.
 
-### Konteks Penggunaan
+### Masalah yang Dipecahkan
 
-Scoring digunakan dalam dua skenario utama:
+Di Digiflazz, satu produk dasar (misalnya "Mobile Legends Weekly Pass") bisa memiliki beberapa buyer product yang menargetkan zona berbeda:
 
-| Skenario | Trigger | Deskripsi |
-|----------|---------|-----------|
-| **Auto-switch produk gangguan** | Seller saat ini nonaktif/bermasalah | Sistem otomatis mencari seller pengganti terbaik |
-| **Optimasi seller** | Pengguna meminta pencarian seller lebih baik | Membandingkan semua seller dan meranking berdasarkan skor |
+| Buyer Product ID | Target Zona | Seller yang Diinginkan |
+|-----------------|-------------|----------------------|
+| `MLWP_SUM` | Sumatra | Seller dengan deskripsi mengandung "sumatra" |
+| `MLWP_JAV` | Jawa | Seller dengan deskripsi mengandung "jawa" |
+| `MLWP_ALL` | All Region | Seller dengan deskripsi mengandung "all region" |
+
+**Tanpa zone management:**
+- Auto-switch bisa memilih seller yang sama untuk semua sibling → konflik
+- Seller modal menampilkan semua seller tanpa filter → membingungkan
+- User harus manual memastikan seller berbeda per zona
+
+**Dengan zone management:**
+- Auto-switch otomatis memfilter seller per zona dan menghindari duplikat
+- Seller modal hanya menampilkan seller yang relevan
+- Satu API call untuk semua sibling (efisien)
 
 ### File Terkait
 
 | File | Peran |
 |------|-------|
-| `src/seller_optimizer.py` | Implementasi filtering, scoring, dan ranking |
-| `src/config.py` | Model data (ScoringConfig, ScoringWeights, ScoredSeller, dll.) |
-| `src/product_monitor.py` | Konsumer scoring — memanggil `find_best_seller()` saat scan |
-| `src/product_updater.py` | Eksekusi hasil scoring — mengirim payload update ke API |
-| `config.json` | Konfigurasi semua parameter scoring |
+| `src/zone_store.py` | SQLite persistence — CRUD rules, groups, assignments, queries |
+| `src/web/routes.py` | API endpoints untuk zone management + zone-aware seller filtering |
+| `src/product_monitor.py` | Zone-aware scan loop — `_resolve_zone_group()` |
+| `src/seller_optimizer.py` | `find_best_seller_for_zone()` — zone-aware scoring |
+| `src/web/static/app.js` | Dashboard UI — Zones tab, zone modal, seller preview |
+| `src/web/templates/index.html` | HTML template — Zones section |
 
 ---
 
-## 2. Arsitektur & Alur Proses
+## 2. Konsep & Terminologi
 
-### Diagram Alur Lengkap
+### Zone Rule
 
-```
-                        +------------------+
-                        |  Trigger:        |
-                        |  - Monitor scan  |
-                        |  - Manual search |
-                        +--------+---------+
-                                 |
-                                 v
-                    +---------------------------+
-                    |  Fetch seller options      |
-                    |  GET /seller/{productId}   |
-                    +------------+--------------+
-                                 |
-                                 v
-                    +---------------------------+
-                    |  TAHAP 1: FILTERING        |
-                    |  Eliminasi seller yang     |
-                    |  tidak memenuhi syarat     |
-                    +------------+--------------+
-                                 |
-                    Seller tidak lolos? --> Dibuang
-                                 |
-                                 v
-                    +---------------------------+
-                    |  TAHAP 2: SCORING          |
-                    |  Hitung skor 4 faktor      |
-                    |  + preferred bonus          |
-                    +------------+--------------+
-                                 |
-                                 v
-                    +---------------------------+
-                    |  TAHAP 3: RANKING          |
-                    |  Sort descending by score  |
-                    |  Ambil rank #1             |
-                    +------------+--------------+
-                                 |
-                                 v
-                    +---------------------------+
-                    |  Validasi: seller terbaik  |
-                    |  != seller saat ini?        |
-                    +------------+--------------+
-                        |                |
-                     Ya |                | Tidak
-                        v                v
-                  Return seller    Return None
-                  terbaik          (skip)
-```
+Filter pattern **reusable** yang didefinisikan secara global. Setiap rule berisi:
+- **name** — nama deskriptif (contoh: "Zona Sumatra")
+- **match_patterns** — array string yang **semua** harus cocok (AND logic) di deskripsi seller
 
-### Alur di Kode
-
-```python
-# Entry point utama (seller_optimizer.py:26-59)
-async def find_best_seller(product, allow_same_seller, ignore_price_ceiling):
-    raw = await client.get_seller_options(product.id)     # 1. Fetch dari API
-    filtered = _filter_sellers(raw, product)               # 2. Filter
-    ranked = _score_and_rank(filtered, product)            # 3. Score & Rank
-    return ranked[0] if ranked else None                   # 4. Return terbaik
-```
-
----
-
-## 3. Tahap 1: Filtering (Pra-Scoring)
-
-Sebelum scoring dimulai, seller yang jelas tidak memenuhi syarat dieliminasi. Ada **dua mode** filtering:
-
-### 3.1 Filter Normal (`_filter_sellers`)
-
-Digunakan untuk optimasi seller biasa. Tiga kriteria **wajib** dipenuhi:
-
-#### Kriteria 1: Status Aktif
-
-```python
-if s.get("status_sellerSku") != 1:
-    continue  # ELIMINASI: seller tidak aktif
-```
-
-- **Field:** `status_sellerSku`
-- **Syarat:** Harus bernilai `1` (aktif)
-- **Alasan:** Seller dengan status selain 1 sedang gangguan/maintenance, tidak bisa menerima transaksi
-
-#### Kriteria 2: Bukan Seller yang Di-block
-
-```python
-name = (s.get("seller") or "").lower()
-code = (s.get("seller_sku_code") or "").lower()
-if any(b.lower() in name or b.lower() in code for b in blocked):
-    continue  # ELIMINASI: seller di-block
-```
-
-- **Field:** `seller` (nama) dan `seller_sku_code` (kode SKU)
-- **Metode:** Substring matching, case-insensitive
-- **Konfigurasi:** `scoring.blockedSellers` di `config.json`
-- **Alasan:** Memungkinkan pengguna mem-blacklist seller tertentu yang memiliki track record buruk
-
-#### Kriteria 3: Price Ceiling (Batas Harga Maksimum)
-
-```python
-max_allowed = current_price * (1 + max_increase / 100)
-if current_price > 0 and s.get("price", 0) > max_allowed:
-    continue  # ELIMINASI: harga terlalu mahal
-```
-
-- **Formula:** `Harga_Maks = Harga_Saat_Ini x (1 + maxPriceIncreasePercent / 100)`
-- **Default:** Maksimum 10% kenaikan harga
-- **Contoh:** Harga saat ini Rp100.000 → batas maksimum Rp110.000
-- **Alasan:** Mencegah switch ke seller yang harganya jauh lebih mahal dari seller saat ini
-
-### 3.2 Filter Basic (`_filter_sellers_basic`)
-
-Digunakan saat **resolve produk gangguan** (`ignore_price_ceiling=True`). Hanya menerapkan:
-
-- Kriteria 1: Status aktif
-- Kriteria 2: Bukan seller di-block
-
-**Price ceiling diabaikan** karena produk yang gangguan lebih prioritas untuk segera diperbaiki — mendapatkan seller aktif lebih penting daripada mempertahankan harga.
-
-### 3.3 Tabel Ringkasan Filter
-
-| Kriteria | Filter Normal | Filter Basic (Gangguan) |
-|----------|:------------:|:----------------------:|
-| Status aktif (`status_sellerSku == 1`) | Ya | Ya |
-| Bukan seller di-block | Ya | Ya |
-| Price ceiling (maks +10%) | Ya | **Tidak** |
-
----
-
-## 4. Tahap 2: Scoring (Penilaian)
-
-### 4.1 Formula Utama
-
-Setiap seller yang lolos filter dinilai menggunakan **Weighted Additive Scoring Model**:
-
-```
-Total = (Score_Price  x W_Price)
-      + (Score_Conn   x W_Connection)
-      + (Score_SLA    x W_SLA)
-      + (Score_Stock  x W_Stock)
-      + Bonus_Preferred
-```
-
-Dengan bobot default:
-
-| Faktor | Simbol | Bobot Default | Rentang Skor | Kontribusi Maks |
-|--------|--------|:------------:|:------------:|:--------------:|
-| Price | W_Price | **0.4** (40%) | 0 — 100 | 40.0 poin |
-| Connection Type | W_Connection | **0.3** (30%) | 0 — 100 | 30.0 poin |
-| SLA | W_SLA | **0.2** (20%) | 0 — 100 | 20.0 poin |
-| Stock | W_Stock | **0.1** (10%) | 0 — 100 | 10.0 poin |
-| **Preferred Bonus** | — | +20 flat | 0 atau 20 | 20.0 poin |
-
-**Skor Maksimum Teoritis:** 100.0 (tanpa bonus) atau **120.0** (dengan preferred bonus)
-
-### 4.2 Faktor 1: Price Score (Harga)
-
-**Bobot: 40%** — Faktor dengan pengaruh terbesar.
-
-```python
-def _score_price(self, price, min_price):
-    if not price or price <= 0 or not min_price or min_price <= 0:
-        return 0                              # Harga tidak valid
-    if price == min_price:
-        return 100                            # Harga termurah = skor sempurna
-    diff = ((price - min_price) / min_price) * 100
-    return max(0, round(100 - diff))          # Skor turun seiring selisih %
-```
-
-#### Formula
-
-```
-Price_Score = 100 - ((Harga_Seller - Harga_Minimum) / Harga_Minimum x 100)
-```
-
-Dimana `Harga_Minimum` = harga termurah di antara **semua** seller yang lolos filter.
-
-#### Karakteristik
-
-| Kondisi | Skor |
-|---------|:----:|
-| Harga = termurah | **100** |
-| Harga 5% di atas minimum | **95** |
-| Harga 10% di atas minimum | **90** |
-| Harga 50% di atas minimum | **50** |
-| Harga 100%+ di atas minimum | **0** |
-| Harga tidak valid / null | **0** |
-
-#### Mengapa Relatif terhadap Minimum?
-
-Scoring harga menggunakan perbandingan **relatif** terhadap harga termurah, bukan harga absolut. Ini karena:
-- Rentang harga berbeda-beda per kategori produk (pulsa Rp5.000 vs token listrik Rp1.000.000)
-- Yang penting adalah **seberapa kompetitif** harga seller dibanding kompetitor, bukan angka absolutnya
-
-### 4.3 Faktor 2: Connection Type Score (Tipe Koneksi)
-
-**Bobot: 30%** — Faktor kedua terbesar.
-
-```python
-def _score_connection_type(self, conn_type):
-    scores = self.scoring.connection_type_scores
-    return scores.get(conn_type or "", scores.get("", 0))
-```
-
-#### Nilai Default
-
-| Tipe Koneksi | Skor | Deskripsi |
-|:------------:|:----:|-----------|
-| **IP** | **100** | Koneksi langsung via Internet Protocol — latensi rendah, proses cepat |
-| **H2H** | **70** | Hub-to-Hub — melalui perantara/aggregator, latensi lebih tinggi |
-| *(lainnya)* | **0** | Tipe tidak dikenal |
-
-#### Mengapa IP > H2H?
-
-- **IP (Internet Protocol):** Koneksi langsung antara buyer dan seller. Transaksi diproses real-time tanpa perantara. Kecepatan dan reliabilitas lebih tinggi.
-- **H2H (Hub-to-Hub):** Melalui perantara/hub. Ada overhead tambahan untuk routing, potensi delay, dan titik kegagalan tambahan.
-
-Gap skor 30 poin (100 vs 70) mencerminkan bahwa H2H masih layak digunakan, tetapi IP jelas lebih disukai.
-
-### 4.4 Faktor 3: SLA Score (Service Level Agreement)
-
-**Bobot: 20%**
-
-```python
-def _score_sla(self, sla_string):
-    if not sla_string:
-        return 0
-    match = re.search(r"H\+(\d+)", sla_string, re.IGNORECASE)
-    if not match:
-        return 0
-    key = f"H+{match.group(1)}"
-    return self.scoring.sla_scores.get(key, 0)
-```
-
-#### Parsing SLA
-
-SLA diekstrak dari field `seller_details.sla` menggunakan regex `H\+(\d+)`. Contoh:
-- `"H+0"` → match, key = `"H+0"`
-- `"Proses H+1 jam"` → match, key = `"H+1"`
-- `""` atau `null` → tidak match, skor = 0
-
-#### Nilai Default
-
-| SLA | Skor | Arti |
-|:---:|:----:|------|
-| **H+0** | **100** | Proses langsung / instan — transaksi selesai dalam hitungan detik-menit |
-| **H+1** | **60** | Proses dalam 1 jam — ada delay tapi masih acceptable |
-| **H+2** | **30** | Proses dalam 2 jam — delay cukup signifikan |
-| *(lainnya)* | **0** | SLA tidak diketahui atau > H+2 |
-
-#### Mengapa Skor Turun Curam?
-
-Penurunan dari H+0 (100) ke H+1 (60) sangat signifikan (-40 poin) karena:
-- Untuk produk digital (pulsa, token, voucher), kecepatan proses adalah faktor kritis
-- Pelanggan mengharapkan pengiriman instan
-- Delay bisa menyebabkan komplain dan refund
-
-### 4.5 Faktor 4: Stock Score (Ketersediaan Stok)
-
-**Bobot: 10%** — Faktor dengan pengaruh terkecil.
-
-```python
-def _score_stock(self, seller):
-    if seller.get("unlimited_stock"):
-        return 100    # Stok unlimited
-    if (seller.get("stock") or 0) > 0:
-        return 100    # Ada stok
-    return 0          # Stok habis
-```
-
-#### Nilai
-
-| Kondisi | Skor |
-|---------|:----:|
-| `unlimited_stock == true` | **100** |
-| `stock > 0` | **100** |
-| `stock == 0` atau `null` | **0** |
-
-#### Mengapa Biner (0 atau 100)?
-
-Scoring stok bersifat **biner** karena:
-- Yang penting adalah **ada atau tidak** stok, bukan jumlah persisnya
-- Seller dengan stok 10 vs stok 10.000 sama-sama bisa melayani transaksi
-- Stok 0 berarti seller tidak bisa melayani sama sekali
-
-#### Mengapa Bobot Rendah (10%)?
-
-- Sebagian besar seller aktif memiliki stok (sehingga faktor ini jarang menjadi pembeda)
-- Seller tanpa stok seharusnya sudah ditandai nonaktif (`status_sellerSku != 1`) dan tereliminiasi di tahap filtering
-- Bobot 10% berfungsi sebagai **safety net** untuk kasus edge dimana seller aktif tapi kehabisan stok
-
-### 4.6 Bonus: Preferred Sellers
-
-```python
-if self.scoring.preferred_sellers:
-    seller_name = (s.get("seller") or "").lower()
-    if any(p.lower() in seller_name for p in self.scoring.preferred_sellers):
-        total += 20
-```
-
-#### Mekanisme
-
-- **Nilai:** +20 poin flat (di luar skala 0-100 per faktor)
-- **Matching:** Substring, case-insensitive
-- **Konfigurasi:** `scoring.preferredSellers` di `config.json`
-
-#### Dampak +20 Bonus
-
-Bonus 20 poin cukup signifikan untuk menggeser ranking:
-- Setara dengan selisih harga ~50% (50 poin price x 0.4 = 20)
-- Setara dengan upgrade dari H2H ke IP (30 poin x 0.3 = 9) + upgrade SLA (40 poin x 0.2 = 8) + stok (100 poin x 0.1 = 10) 
-- Cukup untuk mendorong seller preferred naik 1-2 peringkat, tetapi **tidak cukup** untuk mengalahkan seller yang jauh lebih unggul di semua faktor
-
----
-
-## 5. Tahap 3: Ranking & Seleksi
-
-### 5.1 Sorting
-
-```python
-scored.sort(key=lambda x: x.score, reverse=True)
-```
-
-Semua seller yang sudah di-score diurutkan **descending** (skor tertinggi = rank 1).
-
-### 5.2 Pembulatan Skor
-
-```python
-score = round(total * 10) / 10  # Pembulatan ke 1 desimal
-```
-
-Skor dibulatkan ke **1 angka desimal** untuk menghindari floating-point noise. Contoh: `82.00000000001` → `82.0`
-
-### 5.3 Validasi Seller Terbaik
-
-Setelah ranking, dilakukan pengecekan apakah seller terbaik **sama** dengan seller saat ini:
-
-```python
-if not allow_same_seller:
-    best = ranked[0].seller
-    if (
-        best.id == product.seller_sku_id                              # ID sama
-        or best.seller_sku_code == product.seller_sku_code            # SKU code sama
-        or (best.seller == product.seller and best.seller != "-")     # Nama sama (bukan kosong)
-    ):
-        return None  # Skip — tidak perlu switch
-```
-
-**Alasan:** Jika seller terbaik ternyata sama dengan yang sudah terpasang, tidak ada alasan untuk melakukan switch. Return `None` berarti produk sudah optimal.
-
-### 5.4 Output: ScoredSeller
-
-Objek yang dikembalikan berisi:
-
-```python
-class ScoredSeller(BaseModel):
-    seller: Seller                          # Data lengkap seller
-    score: float                            # Skor final (1 desimal)
-    breakdown: dict[str, float]             # Skor per faktor:
-                                            #   - "price": 0-100
-                                            #   - "connection": 0-100
-                                            #   - "sla": 0-100
-                                            #   - "stock": 0-100
-    price_change: dict[str, Any] | None     # Perubahan harga:
-                                            #   - "amount": selisih dalam Rupiah
-                                            #   - "percent": selisih dalam %
-```
-
----
-
-## 6. Konfigurasi Lengkap
-
-### 6.1 Blok Scoring di `config.json`
-
+Contoh:
 ```json
 {
-  "scoring": {
-    "weights": {
-      "price": 0.4,
-      "connectionType": 0.3,
-      "sla": 0.2,
-      "stock": 0.1
-    },
-    "connectionTypeScores": {
-      "IP": 100,
-      "H2H": 70
-    },
-    "slaScores": {
-      "H+0": 100,
-      "H+1": 60,
-      "H+2": 30
-    },
-    "maxPriceIncreasePercent": 10,
-    "preferredSellers": [],
-    "blockedSellers": []
+  "name": "Zona Sumatra",
+  "match_patterns": ["sumatra"]
+}
+```
+
+Pattern matching:
+- **Case-insensitive** — "sumatra" cocok dengan "SUMATRA", "Sumatra", "All Region kecuali Sumatra"
+- **Substring matching** — pattern "java" cocok dengan "jawa/java region"
+- **AND logic** — semua pattern harus cocok. Pattern `["all region", "kecuali my"]` cocok dengan "All Region kecuali MY,SG" tapi tidak dengan "All Region" saja
+
+### Zone Group
+
+Kumpulan **sibling products** yang berbagi `product_id` dasar yang sama. Setiap group:
+- **product_id** — base product ID dari Digiflazz (bukan buyer product ID)
+- **name** — nama deskriptif
+- **assignments** — daftar buyer products yang di-assign ke group beserta rule-nya
+
+### Zone Assignment
+
+Link antara satu buyer product, satu group, dan satu rule:
+- **buyer_product_id** — ID unik buyer product (contoh: "MLWP_SUM")
+- **group_id** — group yang berisi sibling products
+- **zone_rule_id** — rule yang mendefinisikan zona untuk produk ini
+
+Satu buyer product hanya bisa memiliki **satu assignment** (upsert behavior).
+
+### Sibling Products
+
+Produk-produk buyer yang memiliki `product_id` dasar yang sama. Contoh:
+
+```
+product_id: "gx8QBg" (Mobile Legends Weekly Pass)
+├── Buyer ID: "MpJOx1" (zona Sumatra)
+├── Buyer ID: "pre30788793" (zona Jawa)
+└── Buyer ID: "KpL2m9" (zona All Region)
+```
+
+Semua sibling berbagi seller list yang sama (karena product_id sama), tapi masing-masing harus menggunakan seller yang berbeda sesuai zona-nya.
+
+---
+
+## 3. Database Schema
+
+Database: `data/zones.db` (SQLite, WAL mode, foreign keys enabled)
+
+### Tabel `zone_rules`
+
+```sql
+CREATE TABLE zone_rules (
+    id              TEXT PRIMARY KEY,       -- UUID
+    name            TEXT NOT NULL,          -- Nama rule
+    match_patterns  TEXT NOT NULL,          -- JSON array of lowercase strings
+    created_at      REAL NOT NULL           -- Unix timestamp
+);
+```
+
+### Tabel `zone_groups`
+
+```sql
+CREATE TABLE zone_groups (
+    id          TEXT PRIMARY KEY,           -- UUID
+    product_id  TEXT NOT NULL UNIQUE,       -- Base product_id (satu group per product_id)
+    name        TEXT NOT NULL,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX idx_zg_product_id ON zone_groups(product_id);
+```
+
+### Tabel `zone_assignments`
+
+```sql
+CREATE TABLE zone_assignments (
+    id                TEXT PRIMARY KEY,     -- UUID
+    group_id          TEXT NOT NULL REFERENCES zone_groups(id) ON DELETE CASCADE,
+    zone_rule_id      TEXT NOT NULL REFERENCES zone_rules(id) ON DELETE CASCADE,
+    buyer_product_id  TEXT NOT NULL UNIQUE, -- Satu product hanya bisa satu assignment
+    assigned_at       REAL NOT NULL
+);
+CREATE INDEX idx_za_group   ON zone_assignments(group_id);
+CREATE INDEX idx_za_rule    ON zone_assignments(zone_rule_id);
+CREATE INDEX idx_za_product ON zone_assignments(buyer_product_id);
+```
+
+### Cascade Deletes
+
+- Hapus **zone rule** → semua assignments yang menggunakan rule tersebut otomatis terhapus
+- Hapus **zone group** → semua assignments dalam group tersebut otomatis terhapus
+
+### Migrasi
+
+Sistem otomatis mendeteksi dan migrasi dari schema lama (`zone_definitions` tabel tunggal) ke schema v2 (3 tabel terpisah) saat `open()` dipanggil.
+
+---
+
+## 4. Zone Rules
+
+### CRUD Operations
+
+| Operasi | Method | Deskripsi |
+|---------|--------|-----------|
+| Create | `create_rule(name, match_patterns)` | Buat rule baru. Patterns otomatis di-lowercase dan di-strip |
+| Read All | `get_rules()` | Semua rules, sorted by name, dengan `usage_count` |
+| Read One | `get_rule(rule_id)` | Satu rule by ID |
+| Update | `update_rule(rule_id, name, match_patterns)` | Update nama dan patterns |
+| Delete | `delete_rule(rule_id)` | Hapus rule + cascade ke assignments |
+
+### Pattern Matching Function
+
+```python
+def seller_matches_zone(deskripsi: str | None, match_patterns: list[str]) -> bool
+```
+
+Mengembalikan `True` jika **semua** patterns ada di `deskripsi` (case-insensitive substring matching).
+
+```python
+# Contoh
+seller_matches_zone("All Region kecuali MY,SG", ["all region", "kecuali my"])  # True
+seller_matches_zone("All Region kecuali MY,SG", ["sumatra"])                    # False
+seller_matches_zone("Zona Sumatra Utara", ["sumatra"])                          # True
+seller_matches_zone(None, ["sumatra"])                                          # False
+seller_matches_zone("", [])                                                     # True (empty patterns = match all)
+```
+
+### Tips Membuat Rule
+
+1. **Gunakan pattern spesifik** — `["sumatra"]` lebih baik dari `["sum"]` (menghindari false positive)
+2. **Gunakan multiple patterns untuk presisi** — `["all region", "kecuali my"]` lebih spesifik dari `["all region"]`
+3. **Test dengan Preview** — gunakan fitur Preview di dashboard untuk melihat seller mana yang cocok sebelum assign
+
+---
+
+## 5. Zone Groups
+
+### CRUD Operations
+
+| Operasi | Method | Deskripsi |
+|---------|--------|-----------|
+| Create | `create_group(product_id, name)` | Buat group. product_id harus unik (1 group per product_id) |
+| Read All | `get_groups()` | Semua groups dengan `assignment_count` |
+| Read Detail | `get_group(group_id)` | Detail group + nested `assignments` array |
+| Update | `update_group(group_id, name)` | Rename group |
+| Delete | `delete_group(group_id)` | Hapus group + cascade ke assignments |
+| By Product ID | `get_group_by_product_id(product_id)` | Cari group berdasarkan base product_id |
+
+### Constraint
+
+- **Satu group per product_id** — tidak bisa membuat dua group untuk product_id yang sama (`UNIQUE` constraint)
+- product_id yang dimaksud adalah **base product_id** dari Digiflazz, bukan buyer product ID
+
+---
+
+## 6. Zone Assignments
+
+### Operations
+
+| Operasi | Method | Deskripsi |
+|---------|--------|-----------|
+| Assign | `assign_product(group_id, zone_rule_id, buyer_product_id)` | Assign product ke group + rule. Upsert: jika product sudah di-assign, assignment lama di-replace |
+| Unassign | `unassign_product(buyer_product_id)` | Hapus assignment |
+
+### Query Methods
+
+| Method | Return | Deskripsi |
+|--------|--------|-----------|
+| `get_zone_for_product(buyer_product_id)` | `dict \| None` | Zone info untuk produk: zone_rule_id, zone_name, match_patterns, group_id, group_product_id |
+| `get_sibling_assignments(group_product_id)` | `list[dict]` | Semua buyer products + zone rule info untuk satu base product_id |
+| `get_all_zone_product_ids()` | `set[str]` | Set semua buyer_product_ids yang punya zone assignment |
+
+---
+
+## 7. Zone-Aware Seller Selection
+
+### Alur di Monitor Scan (`product_monitor.py`)
+
+```
+scan_category()
+    │
+    ├── 1. Get all zone-managed product IDs
+    │   └── zone_store.get_all_zone_product_ids()
+    │
+    ├── 2. Separate unhealthy products: zone vs non-zone
+    │   ├── zone_unhealthy → group by product_id
+    │   └── non_zone_unhealthy → standard _resolve_unhealthy_product()
+    │
+    ├── 3. For each sibling group:
+    │   └── _resolve_zone_group(siblings, assignments, result)
+    │       │
+    │       ├── a. Fetch seller list ONCE (shared product_id)
+    │       │
+    │       ├── b. Build used_seller_ids (sellers already in use by healthy siblings)
+    │       │
+    │       └── c. For each unhealthy sibling:
+    │           ├── Get match_patterns from assignment
+    │           ├── find_best_seller_for_zone(product,
+    │           │     match_patterns, excluded_seller_ids, seller_list)
+    │           ├── Add chosen seller to used_seller_ids
+    │           └── Add to batch update buffer
+    │
+    └── 4. Flush batch update to API
+```
+
+### `find_best_seller_for_zone()` di `seller_optimizer.py`
+
+```python
+async def find_best_seller_for_zone(
+    self,
+    product: Product,
+    *,
+    match_patterns: list[str],           # Pattern zona
+    excluded_seller_ids: set[str],       # Seller sibling yang sudah dipakai
+    seller_list: list[dict] | None,      # Pre-fetched (hemat API call)
+    allow_same_seller: bool = False,
+    ignore_price_ceiling: bool = False,
+) -> ScoredSeller | None:
+```
+
+Pipeline:
+1. Filter standar (aktif, tidak di-block, price ceiling)
+2. **Zone filter** — `seller_matches_zone(deskripsi, match_patterns)`
+3. **Sibling exclusion** — remove seller yang ID-nya di `excluded_seller_ids`
+4. Score & rank dengan formula standar (harga 40%, koneksi 30%, SLA 20%, stok 10%, bonus)
+5. Return seller terbaik atau `None`
+
+### Zone-Aware Seller Modal (`routes.py`)
+
+Endpoint `GET /api/products/{product_id}/sellers` juga zone-aware:
+
+```python
+# 1. Resolve base product_id dari product list
+# 2. Fetch seller list dengan product_id (bukan buyer ID)
+# 3. Build excluded_ids dari sibling products (product_id sama, seller_sku_id berbeda)
+# 4. Jika produk punya zone assignment:
+#    - Filter seller by match_patterns
+#    - Exclude sibling sellers
+# 5. Jika tidak ada zone tapi ada siblings:
+#    - Hanya exclude sibling sellers
+```
+
+---
+
+## 8. API Endpoints
+
+Base path: `/api/zones`
+
+### Zone Rules
+
+#### `GET /api/zones/rules`
+
+List semua zone rules.
+
+**Response:**
+```json
+{
+  "rules": [
+    {
+      "id": "uuid-1",
+      "name": "Zona Sumatra",
+      "match_patterns": ["sumatra"],
+      "created_at": 1712345678.0,
+      "usage_count": 3
+    }
+  ]
+}
+```
+
+#### `POST /api/zones/rules`
+
+Buat zone rule baru.
+
+**Request Body:**
+```json
+{
+  "name": "Zona Jawa",
+  "match_patterns": ["jawa", "java"]
+}
+```
+
+**Response:**
+```json
+{
+  "ok": true,
+  "rule": {
+    "id": "uuid-2",
+    "name": "Zona Jawa",
+    "match_patterns": ["jawa", "java"],
+    "created_at": 1712345700.0
   }
 }
 ```
 
-### 6.2 Referensi Parameter
+#### `PUT /api/zones/rules/{rule_id}`
 
-| Parameter | Tipe | Default | Deskripsi |
-|-----------|------|---------|-----------|
-| `weights.price` | float | 0.4 | Bobot faktor harga (0.0 — 1.0) |
-| `weights.connectionType` | float | 0.3 | Bobot faktor tipe koneksi |
-| `weights.sla` | float | 0.2 | Bobot faktor SLA |
-| `weights.stock` | float | 0.1 | Bobot faktor stok |
-| `connectionTypeScores` | object | `{"IP": 100, "H2H": 70}` | Mapping tipe koneksi ke skor |
-| `slaScores` | object | `{"H+0": 100, ...}` | Mapping SLA ke skor |
-| `maxPriceIncreasePercent` | int | 10 | Batas maks kenaikan harga (%) untuk filtering |
-| `preferredSellers` | string[] | `[]` | Daftar nama seller yang diberi bonus +20 |
-| `blockedSellers` | string[] | `[]` | Daftar nama seller yang dieliminasi |
+Update zone rule.
 
-### 6.3 Catatan Penting
-
-- **Jumlah bobot tidak harus = 1.0**, tapi disarankan agar skor total mudah diinterpretasi (maks 100)
-- **`connectionTypeScores` dan `slaScores` bisa ditambah** untuk tipe baru tanpa ubah kode
-- **`preferredSellers` dan `blockedSellers`** menggunakan substring matching — `"tokopedia"` akan cocok dengan `"PT Tokopedia Digital"` dan `"tokopedia-h2h"`
-
----
-
-## 7. Contoh Kalkulasi
-
-### Skenario
-
-Produk "TELKOMSEL 50K" saat ini menggunakan Seller X dengan harga Rp49.500. Seller X mengalami gangguan. Sistem mencari pengganti.
-
-### Seller Tersedia (Setelah Filter)
-
-| # | Seller | Harga | Koneksi | SLA | Stok | Preferred? |
-|:-:|--------|------:|:-------:|:---:|:----:|:----------:|
-| A | Indosat Digital | Rp48.000 | IP | H+0 | Unlimited | Tidak |
-| B | Telkom Wholesale | Rp48.000 | H2H | H+0 | 500 | Tidak |
-| C | Mitra Perkasa | Rp50.000 | IP | H+1 | Unlimited | Tidak |
-| D | Jaya Cellular | Rp52.000 | IP | H+0 | 200 | Ya |
-
-**Harga minimum** = Rp48.000 (Seller A dan B)
-
-### Kalkulasi Detail
-
-#### Seller A — Indosat Digital
-
-| Faktor | Raw Score | Bobot | Weighted |
-|--------|:---------:|:-----:|:--------:|
-| Price: 48.000 = min → 100 | 100 | x 0.4 | **40.0** |
-| Connection: IP → 100 | 100 | x 0.3 | **30.0** |
-| SLA: H+0 → 100 | 100 | x 0.2 | **20.0** |
-| Stock: unlimited → 100 | 100 | x 0.1 | **10.0** |
-| Preferred: tidak | — | — | **0.0** |
-| | | **TOTAL** | **100.0** |
-
-#### Seller B — Telkom Wholesale
-
-| Faktor | Raw Score | Bobot | Weighted |
-|--------|:---------:|:-----:|:--------:|
-| Price: 48.000 = min → 100 | 100 | x 0.4 | **40.0** |
-| Connection: H2H → 70 | 70 | x 0.3 | **21.0** |
-| SLA: H+0 → 100 | 100 | x 0.2 | **20.0** |
-| Stock: 500 > 0 → 100 | 100 | x 0.1 | **10.0** |
-| Preferred: tidak | — | — | **0.0** |
-| | | **TOTAL** | **91.0** |
-
-#### Seller C — Mitra Perkasa
-
-| Faktor | Raw Score | Bobot | Weighted |
-|--------|:---------:|:-----:|:--------:|
-| Price: (50.000-48.000)/48.000 = 4.17% → 96 | 96 | x 0.4 | **38.4** |
-| Connection: IP → 100 | 100 | x 0.3 | **30.0** |
-| SLA: H+1 → 60 | 60 | x 0.2 | **12.0** |
-| Stock: unlimited → 100 | 100 | x 0.1 | **10.0** |
-| Preferred: tidak | — | — | **0.0** |
-| | | **TOTAL** | **90.4** |
-
-#### Seller D — Jaya Cellular
-
-| Faktor | Raw Score | Bobot | Weighted |
-|--------|:---------:|:-----:|:--------:|
-| Price: (52.000-48.000)/48.000 = 8.33% → 92 | 92 | x 0.4 | **36.8** |
-| Connection: IP → 100 | 100 | x 0.3 | **30.0** |
-| SLA: H+0 → 100 | 100 | x 0.2 | **20.0** |
-| Stock: 200 > 0 → 100 | 100 | x 0.1 | **10.0** |
-| Preferred: ya → +20 | — | — | **+20.0** |
-| | | **TOTAL** | **116.8** |
-
-### Hasil Ranking
-
-| Rank | Seller | Skor | Selisih Harga |
-|:----:|--------|:----:|:-------------:|
-| **1** | **Jaya Cellular** | **116.8** | +Rp2.500 (+5.1%) |
-| 2 | Indosat Digital | 100.0 | -Rp1.500 (-3.0%) |
-| 3 | Telkom Wholesale | 91.0 | -Rp1.500 (-3.0%) |
-| 4 | Mitra Perkasa | 90.4 | +Rp500 (+1.0%) |
-
-**Catatan:** Seller D (Jaya Cellular) memenangkan rank #1 meskipun **bukan termurah** berkat bonus preferred (+20). Tanpa bonus, skor D = 96.8 dan rank-nya turun ke #2.
-
----
-
-## 8. Dasar Penentuan Bobot
-
-### 8.1 Mengapa Price Mendapat Bobot Tertinggi (40%)?
-
-Pada bisnis reselling produk digital, **margin keuntungan sangat tipis** (seringkali < 5% dari harga jual). Selisih harga beli Rp500-1.000 per transaksi bisa berdampak signifikan pada profitabilitas total. Oleh karena itu:
-
-- Harga menjadi pertimbangan nomor satu
-- Tapi tidak mendominasi (bukan 70-80%) karena harga murah tidak berguna jika transaksi gagal atau lambat
-
-### 8.2 Mengapa Connection Type di Posisi Kedua (30%)?
-
-Tipe koneksi menentukan **reliabilitas dan kecepatan fundamental** dari jalur transaksi:
-
-- Koneksi IP yang direct memiliki failure rate lebih rendah
-- Overhead routing di H2H menambah latensi dan titik kegagalan
-- Untuk produk real-time (pulsa, token), koneksi yang stabil lebih berharga daripada penghematan kecil
-
-### 8.3 Mengapa SLA Mendapat 20%?
-
-SLA mengukur **komitmen waktu proses** dari seller:
-
-- H+0 (instan) sangat berbeda pengalaman pelanggannya dibanding H+1 (1 jam)
-- Namun SLA adalah **janji**, bukan jaminan — reliabilitas aktual juga bergantung pada koneksi
-- Bobot 20% memberi penghargaan pada seller dengan SLA cepat tanpa mengalahkan faktor harga dan koneksi
-
-### 8.4 Mengapa Stock Hanya 10%?
-
-Stok adalah **prerequisite** bukan differentiator:
-
-- Seller tanpa stok seharusnya sudah terfilter di tahap filtering (nonaktif)
-- Di antara seller yang aktif, hampir semua memiliki stok
-- 10% berfungsi sebagai tiebreaker dan safety net
-
-### 8.5 Ringkasan Filosofi Bobot
-
-```
-Profitabilitas (Price 40%) > Reliabilitas (Connection 30%) > Kecepatan (SLA 20%) > Ketersediaan (Stock 10%)
+**Request Body:**
+```json
+{
+  "name": "Zona Jawa Updated",
+  "match_patterns": ["jawa", "java", "sunda"]
+}
 ```
 
-Urutan ini mencerminkan bahwa dalam bisnis reselling digital:
-1. Harus **menguntungkan** (price)
-2. Harus **berhasil terkirim** (connection)
-3. Harus **cepat sampai** (SLA)
-4. Harus **tersedia** (stock) — biasanya sudah terjamin oleh filter status aktif
+#### `DELETE /api/zones/rules/{rule_id}`
+
+Hapus zone rule. Cascade: semua assignments yang menggunakan rule ini otomatis terhapus.
 
 ---
 
-## 9. Referensi Kode Sumber
+### Zone Groups
 
-| Komponen | File | Baris |
-|----------|------|:-----:|
-| Class `SellerOptimizer` | `src/seller_optimizer.py` | 20-181 |
-| `find_best_seller()` — entry point | `src/seller_optimizer.py` | 26-59 |
-| `_filter_sellers()` — filter normal | `src/seller_optimizer.py` | 86-104 |
-| `_filter_sellers_basic()` — filter gangguan | `src/seller_optimizer.py` | 61-74 |
-| `_score_and_rank()` — scoring + ranking | `src/seller_optimizer.py` | 106-152 |
-| `_score_price()` — skor harga | `src/seller_optimizer.py` | 154-160 |
-| `_score_connection_type()` — skor koneksi | `src/seller_optimizer.py` | 162-164 |
-| `_score_sla()` — skor SLA | `src/seller_optimizer.py` | 166-173 |
-| `_score_stock()` — skor stok | `src/seller_optimizer.py` | 175-179 |
-| Model `ScoringConfig` | `src/config.py` | 51-65 |
-| Model `ScoringWeights` | `src/config.py` | 42-48 |
-| Model `ScoredSeller` | `src/config.py` | 188-192 |
-| `diagnose_product()` — diagnosis gangguan | `src/product_monitor.py` | 320-333 |
-| `_resolve_unhealthy_product()` — penggunaan scoring | `src/product_monitor.py` | 203-226 |
+#### `GET /api/zones/groups`
+
+List semua zone groups.
+
+**Response:**
+```json
+{
+  "groups": [
+    {
+      "id": "uuid-g1",
+      "product_id": "gx8QBg",
+      "name": "ML Weekly Pass Zones",
+      "created_at": 1712345678.0,
+      "assignment_count": 3
+    }
+  ]
+}
+```
+
+#### `GET /api/zones/groups/{group_id}`
+
+Detail group dengan assignments.
+
+**Response:**
+```json
+{
+  "group": {
+    "id": "uuid-g1",
+    "product_id": "gx8QBg",
+    "name": "ML Weekly Pass Zones",
+    "created_at": 1712345678.0,
+    "assignments": [
+      {
+        "id": "uuid-a1",
+        "buyer_product_id": "MpJOx1",
+        "assigned_at": 1712345700.0,
+        "rule_id": "uuid-1",
+        "rule_name": "Zona Sumatra",
+        "match_patterns": ["sumatra"]
+      }
+    ]
+  }
+}
+```
+
+#### `POST /api/zones/groups`
+
+Buat zone group baru.
+
+**Request Body:**
+```json
+{
+  "product_id": "gx8QBg",
+  "name": "ML Weekly Pass Zones"
+}
+```
+
+#### `PUT /api/zones/groups/{group_id}`
+
+Rename zone group.
+
+**Request Body:**
+```json
+{
+  "name": "New Group Name"
+}
+```
+
+#### `DELETE /api/zones/groups/{group_id}`
+
+Hapus zone group. Cascade: semua assignments dalam group ini otomatis terhapus.
+
+---
+
+### Zone Assignments
+
+#### `POST /api/zones/assignments`
+
+Assign buyer product ke group + rule.
+
+**Request Body:**
+```json
+{
+  "group_id": "uuid-g1",
+  "zone_rule_id": "uuid-1",
+  "buyer_product_id": "MpJOx1"
+}
+```
+
+**Behavior:** Jika buyer_product_id sudah punya assignment, assignment lama di-replace (upsert).
+
+#### `DELETE /api/zones/assignments/{buyer_product_id}`
+
+Remove assignment untuk buyer product.
+
+---
+
+### Zone Info & Preview
+
+#### `GET /api/zones/product/{buyer_product_id}`
+
+Zone assignment info untuk satu buyer product + semua groups/rules yang tersedia.
+
+**Response:**
+```json
+{
+  "current": {
+    "id": "uuid-a1",
+    "group_id": "uuid-g1",
+    "zone_rule_id": "uuid-1",
+    "buyer_product_id": "MpJOx1",
+    "assigned_at": 1712345700.0,
+    "rule_name": "Zona Sumatra",
+    "match_patterns": ["sumatra"],
+    "group_name": "ML Weekly Pass Zones"
+  },
+  "groups": [...],
+  "rules": [...]
+}
+```
+
+`current` = `null` jika produk belum di-assign ke zona.
+
+#### `GET /api/zones/groups/{group_id}/preview`
+
+Preview: seller mana yang cocok untuk setiap rule di group. **Melakukan live API call** ke Digiflazz untuk fetch seller list.
+
+**Response:**
+```json
+{
+  "group": {...},
+  "preview": [
+    {
+      "rule_id": "uuid-1",
+      "rule_name": "Zona Sumatra",
+      "match_patterns": ["sumatra"],
+      "products": ["MpJOx1"],
+      "matching_sellers": [
+        {
+          "id": "seller-1",
+          "seller": "PT Digital Sumatra",
+          "deskripsi": "Layanan zona Sumatra dan sekitarnya",
+          "price": 48000,
+          "connection_type": "IP",
+          "status_sellerSku": 1
+        }
+      ],
+      "match_count": 5
+    }
+  ]
+}
+```
+
+---
+
+## 9. Dashboard UI
+
+### Tab Zones
+
+Sidebar navigation: klik **Zones** untuk membuka.
+
+#### Sub-tab Rules
+
+- **Daftar rules** — card per rule menampilkan nama, patterns, usage count
+- **Create Rule** — modal: input nama + patterns (satu per baris di textarea)
+- **Edit Rule** — modal pre-filled dengan data rule saat ini
+- **Delete Rule** — konfirmasi sebelum hapus (cascade warning)
+
+#### Sub-tab Product Groups
+
+- **Daftar groups** — card per group menampilkan nama, product_id, jumlah assignments
+- **Create Group** — modal: input nama + base product_id
+- **Delete Group** — konfirmasi sebelum hapus (cascade warning)
+- **Click group** → buka Group Detail
+
+#### Group Detail
+
+- **Back button** — kembali ke list groups
+- **Assignments table** — buyer_product_id, rule name, patterns, actions
+- **Assign Product** — modal: pilih buyer_product_id + zone rule dari dropdown
+- **Remove assignment** — hapus assignment per produk
+- **Preview Zones** — buka modal preview (live seller matching per rule)
+
+### Per-Product Zone Assignment
+
+Di tab **Products**, setiap baris produk memiliki tombol **Zone** yang membuka modal:
+- Menampilkan assignment saat ini (jika ada)
+- Dropdown untuk pilih group dan rule
+- Tombol Assign / Remove
+- Tidak perlu navigasi ke tab Zones
+
+### Seller Modal (Zone-Aware)
+
+Saat membuka Seller Modal untuk produk yang ter-assign ke zona:
+- Hanya menampilkan seller yang cocok dengan zone patterns
+- Seller yang sudah dipakai sibling otomatis disembunyikan
+- Seller description bisa di-expand (klik baris seller)
+
+---
+
+## 10. Contoh Penggunaan
+
+### Skenario: Game Voucher dengan Zona Regional
+
+**Langkah 1: Buat Zone Rules**
+
+```
+Rule 1: "Zona Sumatra"     → patterns: ["sumatra"]
+Rule 2: "Zona Jawa"        → patterns: ["jawa"]
+Rule 3: "All Region"       → patterns: ["all region"]
+```
+
+**Langkah 2: Buat Zone Group**
+
+```
+Group: "Game Voucher XYZ Zones"
+Product ID: "gx8QBg"
+```
+
+**Langkah 3: Assign Products**
+
+```
+Buyer Product "MpJOx1" → Group "Game Voucher XYZ" + Rule "Zona Sumatra"
+Buyer Product "pre30788793" → Group "Game Voucher XYZ" + Rule "Zona Jawa"
+Buyer Product "KpL2m9" → Group "Game Voucher XYZ" + Rule "All Region"
+```
+
+**Langkah 4: Otomatis Berjalan**
+
+Saat monitor scan mendeteksi `MpJOx1` bermasalah:
+
+1. Sistem mendeteksi `MpJOx1` ada di zone group
+2. Fetch seller list untuk `gx8QBg` (1 API call)
+3. Filter seller yang deskripsinya mengandung "sumatra"
+4. Exclude seller yang sudah dipakai `pre30788793` dan `KpL2m9`
+5. Score & rank seller yang tersisa
+6. Switch ke seller terbaik
+
+Jika `pre30788793` juga bermasalah di cycle yang sama:
+- Seller yang sudah dipilih untuk `MpJOx1` otomatis di-exclude
+- Jadi tidak akan ada dua sibling yang menggunakan seller yang sama
+
+### Preview di Dashboard
+
+Sebelum melakukan assignment, gunakan **Preview Zones** untuk melihat:
+- Berapa seller yang cocok per rule
+- Seller mana saja yang cocok
+- Apakah ada rule yang tidak ada seller yang cocok (pattern terlalu ketat)
+
+---
+
+## 11. Referensi Kode Sumber
+
+| Komponen | File | Deskripsi |
+|----------|------|-----------|
+| `ZoneStore` class | `src/zone_store.py` | SQLite CRUD + queries |
+| `seller_matches_zone()` | `src/zone_store.py:41` | Pattern matching function |
+| `_migrate_if_needed()` | `src/zone_store.py` | Schema v1 → v2 migration |
+| `_resolve_zone_group()` | `src/product_monitor.py` | Zone-aware scan resolution |
+| `find_best_seller_for_zone()` | `src/seller_optimizer.py` | Zone-aware scoring |
+| Zone API routes | `src/web/routes.py` | `/api/zones/*` endpoints |
+| Zone-aware seller endpoint | `src/web/routes.py` | `GET /api/products/{id}/sellers` |
+| Zone UI (JS) | `src/web/static/app.js` | `initZones()`, `loadZoneRules()`, `renderZoneRules()`, `loadZoneGroups()`, `renderZoneGroups()`, `openGroupDetail()`, `showZoneModal()` |
+| Zone HTML | `src/web/templates/index.html` | `#sectionZones`, zone modals |

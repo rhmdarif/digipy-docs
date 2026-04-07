@@ -42,17 +42,6 @@ Di Digiflazz, satu produk dasar (misalnya "Mobile Legends Weekly Pass") bisa mem
 - Seller modal hanya menampilkan seller yang relevan
 - Satu API call untuk semua sibling (efisien)
 
-### File Terkait
-
-| File | Peran |
-|------|-------|
-| `src/zone_store.py` | SQLite persistence — CRUD rules, groups, assignments, queries |
-| `src/web/routes.py` | API endpoints untuk zone management + zone-aware seller filtering |
-| `src/product_monitor.py` | Zone-aware scan loop — `_resolve_zone_group()` |
-| `src/seller_optimizer.py` | `find_best_seller_for_zone()` — zone-aware scoring |
-| `src/web/static/app.js` | Dashboard UI — Zones tab, zone modal, seller preview |
-| `src/web/templates/index.html` | HTML template — Zones section |
-
 ---
 
 ## 2. Konsep & Terminologi
@@ -107,87 +96,11 @@ Semua sibling berbagi seller list yang sama (karena product_id sama), tapi masin
 
 ---
 
-## 3. Database Schema
-
-Database: `data/zones.db` (SQLite, WAL mode, foreign keys enabled)
-
-### Tabel `zone_rules`
-
-```sql
-CREATE TABLE zone_rules (
-    id              TEXT PRIMARY KEY,       -- UUID
-    name            TEXT NOT NULL,          -- Nama rule
-    match_patterns  TEXT NOT NULL,          -- JSON array of lowercase strings
-    created_at      REAL NOT NULL           -- Unix timestamp
-);
-```
-
-### Tabel `zone_groups`
-
-```sql
-CREATE TABLE zone_groups (
-    id          TEXT PRIMARY KEY,           -- UUID
-    product_id  TEXT NOT NULL UNIQUE,       -- Base product_id (satu group per product_id)
-    name        TEXT NOT NULL,
-    created_at  REAL NOT NULL
-);
-CREATE INDEX idx_zg_product_id ON zone_groups(product_id);
-```
-
-### Tabel `zone_assignments`
-
-```sql
-CREATE TABLE zone_assignments (
-    id                TEXT PRIMARY KEY,     -- UUID
-    group_id          TEXT NOT NULL REFERENCES zone_groups(id) ON DELETE CASCADE,
-    zone_rule_id      TEXT NOT NULL REFERENCES zone_rules(id) ON DELETE CASCADE,
-    buyer_product_id  TEXT NOT NULL UNIQUE, -- Satu product hanya bisa satu assignment
-    assigned_at       REAL NOT NULL
-);
-CREATE INDEX idx_za_group   ON zone_assignments(group_id);
-CREATE INDEX idx_za_rule    ON zone_assignments(zone_rule_id);
-CREATE INDEX idx_za_product ON zone_assignments(buyer_product_id);
-```
-
-### Cascade Deletes
-
-- Hapus **zone rule** → semua assignments yang menggunakan rule tersebut otomatis terhapus
-- Hapus **zone group** → semua assignments dalam group tersebut otomatis terhapus
-
-### Migrasi
-
-Sistem otomatis mendeteksi dan migrasi dari schema lama (`zone_definitions` tabel tunggal) ke schema v2 (3 tabel terpisah) saat `open()` dipanggil.
-
----
-
 ## 4. Zone Rules
-
-### CRUD Operations
-
-| Operasi | Method | Deskripsi |
-|---------|--------|-----------|
-| Create | `create_rule(name, match_patterns)` | Buat rule baru. Patterns otomatis di-lowercase dan di-strip |
-| Read All | `get_rules()` | Semua rules, sorted by name, dengan `usage_count` |
-| Read One | `get_rule(rule_id)` | Satu rule by ID |
-| Update | `update_rule(rule_id, name, match_patterns)` | Update nama dan patterns |
-| Delete | `delete_rule(rule_id)` | Hapus rule + cascade ke assignments |
 
 ### Pattern Matching Function
 
-```python
-def seller_matches_zone(deskripsi: str | None, match_patterns: list[str]) -> bool
-```
-
 Mengembalikan `True` jika **semua** patterns ada di `deskripsi` (case-insensitive substring matching).
-
-```python
-# Contoh
-seller_matches_zone("All Region kecuali MY,SG", ["all region", "kecuali my"])  # True
-seller_matches_zone("All Region kecuali MY,SG", ["sumatra"])                    # False
-seller_matches_zone("Zona Sumatra Utara", ["sumatra"])                          # True
-seller_matches_zone(None, ["sumatra"])                                          # False
-seller_matches_zone("", [])                                                     # True (empty patterns = match all)
-```
 
 ### Tips Membuat Rule
 
@@ -198,17 +111,6 @@ seller_matches_zone("", [])                                                     
 ---
 
 ## 5. Zone Groups
-
-### CRUD Operations
-
-| Operasi | Method | Deskripsi |
-|---------|--------|-----------|
-| Create | `create_group(product_id, name)` | Buat group. product_id harus unik (1 group per product_id) |
-| Read All | `get_groups()` | Semua groups dengan `assignment_count` |
-| Read Detail | `get_group(group_id)` | Detail group + nested `assignments` array |
-| Update | `update_group(group_id, name)` | Rename group |
-| Delete | `delete_group(group_id)` | Hapus group + cascade ke assignments |
-| By Product ID | `get_group_by_product_id(product_id)` | Cari group berdasarkan base product_id |
 
 ### Constraint
 
@@ -225,14 +127,6 @@ seller_matches_zone("", [])                                                     
 |---------|--------|-----------|
 | Assign | `assign_product(group_id, zone_rule_id, buyer_product_id)` | Assign product ke group + rule. Upsert: jika product sudah di-assign, assignment lama di-replace |
 | Unassign | `unassign_product(buyer_product_id)` | Hapus assignment |
-
-### Query Methods
-
-| Method | Return | Deskripsi |
-|--------|--------|-----------|
-| `get_zone_for_product(buyer_product_id)` | `dict \| None` | Zone info untuk produk: zone_rule_id, zone_name, match_patterns, group_id, group_product_id |
-| `get_sibling_assignments(group_product_id)` | `list[dict]` | Semua buyer products + zone rule info untuk satu base product_id |
-| `get_all_zone_product_ids()` | `set[str]` | Set semua buyer_product_ids yang punya zone assignment |
 
 ---
 
@@ -267,21 +161,6 @@ scan_category()
     └── 4. Flush batch update to API
 ```
 
-### `find_best_seller_for_zone()` di `seller_optimizer.py`
-
-```python
-async def find_best_seller_for_zone(
-    self,
-    product: Product,
-    *,
-    match_patterns: list[str],           # Pattern zona
-    excluded_seller_ids: set[str],       # Seller sibling yang sudah dipakai
-    seller_list: list[dict] | None,      # Pre-fetched (hemat API call)
-    allow_same_seller: bool = False,
-    ignore_price_ceiling: bool = False,
-) -> ScoredSeller | None:
-```
-
 Pipeline:
 1. Filter standar (aktif, tidak di-block, price ceiling)
 2. **Zone filter** — `seller_matches_zone(deskripsi, match_patterns)`
@@ -290,8 +169,6 @@ Pipeline:
 5. Return seller terbaik atau `None`
 
 ### Zone-Aware Seller Modal (`routes.py`)
-
-Endpoint `GET /api/products/{product_id}/sellers` juga zone-aware:
 
 ```python
 # 1. Resolve base product_id dari product list
@@ -306,232 +183,7 @@ Endpoint `GET /api/products/{product_id}/sellers` juga zone-aware:
 
 ---
 
-## 8. API Endpoints
-
-Base path: `/api/zones`
-
-### Zone Rules
-
-#### `GET /api/zones/rules`
-
-List semua zone rules.
-
-**Response:**
-```json
-{
-  "rules": [
-    {
-      "id": "uuid-1",
-      "name": "Zona Sumatra",
-      "match_patterns": ["sumatra"],
-      "created_at": 1712345678.0,
-      "usage_count": 3
-    }
-  ]
-}
-```
-
-#### `POST /api/zones/rules`
-
-Buat zone rule baru.
-
-**Request Body:**
-```json
-{
-  "name": "Zona Jawa",
-  "match_patterns": ["jawa", "java"]
-}
-```
-
-**Response:**
-```json
-{
-  "ok": true,
-  "rule": {
-    "id": "uuid-2",
-    "name": "Zona Jawa",
-    "match_patterns": ["jawa", "java"],
-    "created_at": 1712345700.0
-  }
-}
-```
-
-#### `PUT /api/zones/rules/{rule_id}`
-
-Update zone rule.
-
-**Request Body:**
-```json
-{
-  "name": "Zona Jawa Updated",
-  "match_patterns": ["jawa", "java", "sunda"]
-}
-```
-
-#### `DELETE /api/zones/rules/{rule_id}`
-
-Hapus zone rule. Cascade: semua assignments yang menggunakan rule ini otomatis terhapus.
-
----
-
-### Zone Groups
-
-#### `GET /api/zones/groups`
-
-List semua zone groups.
-
-**Response:**
-```json
-{
-  "groups": [
-    {
-      "id": "uuid-g1",
-      "product_id": "gx8QBg",
-      "name": "ML Weekly Pass Zones",
-      "created_at": 1712345678.0,
-      "assignment_count": 3
-    }
-  ]
-}
-```
-
-#### `GET /api/zones/groups/{group_id}`
-
-Detail group dengan assignments.
-
-**Response:**
-```json
-{
-  "group": {
-    "id": "uuid-g1",
-    "product_id": "gx8QBg",
-    "name": "ML Weekly Pass Zones",
-    "created_at": 1712345678.0,
-    "assignments": [
-      {
-        "id": "uuid-a1",
-        "buyer_product_id": "MpJOx1",
-        "assigned_at": 1712345700.0,
-        "rule_id": "uuid-1",
-        "rule_name": "Zona Sumatra",
-        "match_patterns": ["sumatra"]
-      }
-    ]
-  }
-}
-```
-
-#### `POST /api/zones/groups`
-
-Buat zone group baru.
-
-**Request Body:**
-```json
-{
-  "product_id": "gx8QBg",
-  "name": "ML Weekly Pass Zones"
-}
-```
-
-#### `PUT /api/zones/groups/{group_id}`
-
-Rename zone group.
-
-**Request Body:**
-```json
-{
-  "name": "New Group Name"
-}
-```
-
-#### `DELETE /api/zones/groups/{group_id}`
-
-Hapus zone group. Cascade: semua assignments dalam group ini otomatis terhapus.
-
----
-
-### Zone Assignments
-
-#### `POST /api/zones/assignments`
-
-Assign buyer product ke group + rule.
-
-**Request Body:**
-```json
-{
-  "group_id": "uuid-g1",
-  "zone_rule_id": "uuid-1",
-  "buyer_product_id": "MpJOx1"
-}
-```
-
-**Behavior:** Jika buyer_product_id sudah punya assignment, assignment lama di-replace (upsert).
-
-#### `DELETE /api/zones/assignments/{buyer_product_id}`
-
-Remove assignment untuk buyer product.
-
----
-
-### Zone Info & Preview
-
-#### `GET /api/zones/product/{buyer_product_id}`
-
-Zone assignment info untuk satu buyer product + semua groups/rules yang tersedia.
-
-**Response:**
-```json
-{
-  "current": {
-    "id": "uuid-a1",
-    "group_id": "uuid-g1",
-    "zone_rule_id": "uuid-1",
-    "buyer_product_id": "MpJOx1",
-    "assigned_at": 1712345700.0,
-    "rule_name": "Zona Sumatra",
-    "match_patterns": ["sumatra"],
-    "group_name": "ML Weekly Pass Zones"
-  },
-  "groups": [...],
-  "rules": [...]
-}
-```
-
-`current` = `null` jika produk belum di-assign ke zona.
-
-#### `GET /api/zones/groups/{group_id}/preview`
-
-Preview: seller mana yang cocok untuk setiap rule di group. **Melakukan live API call** ke Digiflazz untuk fetch seller list.
-
-**Response:**
-```json
-{
-  "group": {...},
-  "preview": [
-    {
-      "rule_id": "uuid-1",
-      "rule_name": "Zona Sumatra",
-      "match_patterns": ["sumatra"],
-      "products": ["MpJOx1"],
-      "matching_sellers": [
-        {
-          "id": "seller-1",
-          "seller": "PT Digital Sumatra",
-          "deskripsi": "Layanan zona Sumatra dan sekitarnya",
-          "price": 48000,
-          "connection_type": "IP",
-          "status_sellerSku": 1
-        }
-      ],
-      "match_count": 5
-    }
-  ]
-}
-```
-
----
-
-## 9. Dashboard UI
+## 8. Dashboard UI
 
 ### Tab Zones
 
@@ -626,17 +278,3 @@ Sebelum melakukan assignment, gunakan **Preview Zones** untuk melihat:
 - Apakah ada rule yang tidak ada seller yang cocok (pattern terlalu ketat)
 
 ---
-
-## 11. Referensi Kode Sumber
-
-| Komponen | File | Deskripsi |
-|----------|------|-----------|
-| `ZoneStore` class | `src/zone_store.py` | SQLite CRUD + queries |
-| `seller_matches_zone()` | `src/zone_store.py:41` | Pattern matching function |
-| `_migrate_if_needed()` | `src/zone_store.py` | Schema v1 → v2 migration |
-| `_resolve_zone_group()` | `src/product_monitor.py` | Zone-aware scan resolution |
-| `find_best_seller_for_zone()` | `src/seller_optimizer.py` | Zone-aware scoring |
-| Zone API routes | `src/web/routes.py` | `/api/zones/*` endpoints |
-| Zone-aware seller endpoint | `src/web/routes.py` | `GET /api/products/{id}/sellers` |
-| Zone UI (JS) | `src/web/static/app.js` | `initZones()`, `loadZoneRules()`, `renderZoneRules()`, `loadZoneGroups()`, `renderZoneGroups()`, `openGroupDetail()`, `showZoneModal()` |
-| Zone HTML | `src/web/templates/index.html` | `#sectionZones`, zone modals |

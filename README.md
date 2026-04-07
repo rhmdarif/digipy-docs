@@ -83,83 +83,6 @@ docker compose up -d --build
 
 ## Konfigurasi
 
-File `config.json`:
-
-```json
-{
-  "auth": {
-    "csrfToken": "",
-    "xsrfToken": "",
-    "cookies": ""
-  },
-  "api": {
-    "baseUrl": "https://member.digiflazz.com/api/v1/buyer/product",
-    "rateLimitPerMinute": 100,
-    "requestTimeoutMs": 30000,
-    "retryAttempts": 3,
-    "retryDelayMs": 2000
-  },
-  "monitor": {
-    "intervalSeconds": 300,
-    "categories": []
-  },
-  "scoring": {
-    "weights": {
-      "price": 0.4,
-      "connectionType": 0.3,
-      "sla": 0.2,
-      "stock": 0.1
-    },
-    "connectionTypeScores": { "IP": 100, "H2H": 70 },
-    "slaScores": { "H+0": 100, "H+1": 60, "H+2": 30 },
-    "maxPriceIncreasePercent": 10,
-    "preferredSellers": [],
-    "blockedSellers": [],
-    "reviewBonusEnabled": true,
-    "reviewBonusMax": 15.0
-  },
-  "sellerCache": {
-    "filePath": "data/sellers.json",
-    "expireMinutes": 30
-  },
-  "behavior": {
-    "dryRun": true,
-    "autoSwitch": false,
-    "preserveMaxPrice": true
-  },
-  "alerts": {
-    "console": true,
-    "logFile": "logs/digiflazz.log"
-  },
-  "dashboard": {
-    "port": 3000,
-    "username": "admin",
-    "password": "changeme",
-    "sessionSecret": "",
-    "allowedOrigins": []
-  },
-  "changeDetection": {
-    "enabled": true,
-    "dbPath": "data/changes.db",
-    "maxHistoryHours": 168,
-    "pruneIntervalHours": 24,
-    "categoryPriorities": {},
-    "alertOnPriceIncreasePercent": 5.0,
-    "alertOnPriceDecrease": true,
-    "alertOnSellerDown": true,
-    "alertOnNewProduct": false
-  },
-  "proactiveScan": {
-    "enabled": false,
-    "batchSize": 50,
-    "minSavingsPercent": 5.0,
-    "cooldownHours": 24,
-    "diffTriggered": true,
-    "diffTriggerPriceIncreasePercent": 3.0
-  }
-}
-```
-
 ### Penjelasan Section
 
 | Section | Deskripsi |
@@ -188,12 +111,11 @@ python -m src.main validate
 1. Browser (Camoufox) terbuka ke halaman login Digiflazz
 2. Kamu login **secara manual** — isi email, password, 2FA
 3. Setelah masuk ke dashboard (`/buyer-area`), cookies otomatis diambil
-4. Cookies dienkripsi dan disimpan ke `~/.digiflazz/session.enc`
+4. Cookies dienkripsi dan disimpan ke `session.enc`
 5. Browser tertutup, tools siap digunakan
 
 ### Session Tersimpan
 
-- Lokasi: `~/.digiflazz/session.enc` (Windows: `C:\Users\<user>\.digiflazz\session.enc`)
 - Enkripsi: Fernet (AES-128-CBC) dengan key dari machine-specific seed
 - Isi: CSRF tokens, cookie header string, raw Playwright cookies
 - Otomatis dimuat saat app start — tidak perlu login ulang
@@ -494,17 +416,6 @@ Setiap scan cycle, ambil batch produk sehat yang belum dicek (atau sudah melewat
 
 ### Konfigurasi
 
-```json
-"proactiveScan": {
-  "enabled": true,
-  "batchSize": 50,
-  "minSavingsPercent": 5.0,
-  "cooldownHours": 24,
-  "diffTriggered": true,
-  "diffTriggerPriceIncreasePercent": 3.0
-}
-```
-
 | Field | Default | Deskripsi |
 |-------|---------|-----------|
 | `enabled` | `false` | Aktifkan rotational sampling (strategy 2) |
@@ -525,18 +436,6 @@ Dengan rate limit 100 req/min dan scan interval 5 menit:
 | Rotational sampling (strategy 2) | ~50 |
 | **Total** | **~67-77** |
 | **Sisa budget** | **~23-33/min** |
-
-### Melihat Hasil
-
-```bash
-# CLI: filter hanya better seller findings
-python -m src.main changes --type better_seller_available
-
-# Dashboard: tab Changes, filter Type = "Better Seller"
-
-# API: dedicated endpoint
-GET /api/changes/better-sellers?hours=24
-```
 
 ---
 
@@ -650,62 +549,6 @@ python -m src.main dashboard
 - **Re-init Service** — hot-reload HTTP client untuk perubahan API settings (base URL, rate limit, timeout)
 - **Auth Cookies** — form input manual cookies (backward compat)
 
-### Dashboard API Routes
-
-| Method | Path | Deskripsi |
-|--------|------|-----------|
-| POST | `/api/login` | Login dashboard (username/password) |
-| POST | `/api/logout` | Logout dashboard |
-| GET | `/api/status` | Status monitor, config, rate limit |
-| GET | `/api/balance` | Saldo akun |
-| POST | `/api/cookies` | Update auth cookies |
-| POST | `/api/config` | Update dryRun/autoSwitch |
-| GET | `/api/config/full` | Full config (sensitive fields masked) |
-| PUT | `/api/config/full` | Update config (deep merge, Pydantic validated, hot-reload) |
-| POST | `/api/action/reinit` | Re-initialize HTTP client (apply API settings) |
-| POST | `/api/action/validate` | Validate auth |
-| POST | `/api/action/scan-closed` | Scan produk gangguan |
-| POST | `/api/action/auto-switch` | Auto-switch seller |
-| POST | `/api/action/activate` | Activate semua produk |
-| POST | `/api/action/delete` | Delete produk gangguan |
-| POST | `/api/action/open-browser` | Buka browser dengan session |
-| POST | `/api/monitor/start` | Start monitor |
-| POST | `/api/monitor/stop` | Stop monitor |
-| GET | `/api/logs` | SSE log stream |
-| GET | `/api/changes` | Riwayat perubahan (params: hours, type, severity, product_id, limit, offset) |
-| GET | `/api/changes/stats` | Statistik perubahan agregat (params: hours) |
-| GET | `/api/changes/product/{id}` | Riwayat perubahan per produk |
-| GET | `/api/changes/better-sellers` | Shortcut untuk better-seller-available changes |
-| GET | `/api/products` | List produk dengan filter & pagination |
-| GET | `/api/products/filters` | Opsi filter yang tersedia |
-| GET | `/api/products/{id}/sellers` | Ranking seller untuk produk |
-| POST | `/api/products/max-price` | Batch update max_price |
-| POST | `/api/products/activate` | Batch activate produk |
-| POST | `/api/products/deactivate` | Batch deactivate produk |
-| POST | `/api/products/switch-seller` | Switch seller produk |
-| POST | `/api/products/delete` | Batch delete produk |
-| GET | `/api/sellers` | List semua seller (params: sort, min_rating, search, faktur, favorites, force_refresh) |
-| POST | `/api/sellers/{id}/favorite` | Toggle seller favorite (body: {action: "add"/"remove"}) |
-| GET | `/api/summary` | Scan summary dari product cache (tanpa API call) |
-| POST | `/api/action/vnc-login` | Login Digiflazz via VNC (headless) atau browser (display) |
-| GET | `/api/vnc/status` | Status VNC server (running/port) |
-| POST | `/api/action/switch-account` | Hapus session, auth, cache untuk ganti akun |
-| POST | `/api/ext/sync-cookies` | Sync cookies dari browser extension (auth: X-Dashboard-Password) |
-| POST | `/api/ext/sync-curl` | Parse cURL command untuk extract cookies (auth: X-Dashboard-Password) |
-| GET | `/api/zones/rules` | List semua zone rules |
-| POST | `/api/zones/rules` | Buat zone rule baru |
-| PUT | `/api/zones/rules/{id}` | Update zone rule |
-| DELETE | `/api/zones/rules/{id}` | Hapus zone rule (cascade ke assignments) |
-| GET | `/api/zones/groups` | List semua zone groups |
-| GET | `/api/zones/groups/{id}` | Detail group + assignments |
-| POST | `/api/zones/groups` | Buat zone group |
-| PUT | `/api/zones/groups/{id}` | Rename zone group |
-| DELETE | `/api/zones/groups/{id}` | Hapus zone group (cascade ke assignments) |
-| POST | `/api/zones/assignments` | Assign produk ke group + rule |
-| DELETE | `/api/zones/assignments/{buyer_product_id}` | Remove assignment |
-| GET | `/api/zones/product/{buyer_product_id}` | Zone info + available groups/rules untuk produk |
-| GET | `/api/zones/groups/{id}/preview` | Preview seller matching per zone rule (live API call) |
-
 ### Auto-login URL
 
 Saat dashboard start, auto-login URL ditampilkan di terminal:
@@ -727,26 +570,6 @@ cd python
 docker compose up -d --build
 
 # Dashboard: http://localhost:3001
-```
-
-### docker-compose.yml
-
-```yaml
-services:
-  digiflazz:
-    build: .
-    container_name: digiflazz-products
-    restart: unless-stopped
-    ports:
-      - "3001:3000"       # Dashboard
-      - "6080:6080"       # VNC login (noVNC)
-    volumes:
-      - ./config.json:/app/config.json:ro    # Config (edit di host)
-      - digiflazz-data:/data                  # Session persistence
-      - ./logs:/app/logs                      # Log files
-    environment:
-      - DIGIFLAZZ_SESSION_DIR=/data
-      - NODE_OPTIONS=--no-deprecation
 ```
 
 ### Login untuk Docker
@@ -790,90 +613,6 @@ docker compose run --rm digiflazz python -m src.main monitor --auto-switch --no-
 
 # Logs
 docker compose logs -f
-```
-
----
-
-## Arsitektur
-
-### File Structure
-
-```
-python/
-├── src/
-│   ├── main.py              # CLI entry point (argparse + asyncio)
-│   ├── auth.py              # Browser login + encrypted session
-│   ├── client.py            # httpx API client + retry + rate limit
-│   ├── config.py            # Pydantic config & data models
-│   ├── rate_limiter.py      # Async token bucket (100 req/min)
-│   ├── seller_optimizer.py  # Multi-factor seller scoring
-│   ├── product_updater.py   # Payload builder + batch operations
-│   ├── product_monitor.py   # Scan / diagnose / resolve / monitor loop
-│   ├── product_manager.py   # Interactive product management + product/seller cache
-│   ├── change_models.py     # Pydantic models untuk change detection
-│   ├── change_store.py      # SQLite persistence (snapshots, changes, samples)
-│   ├── change_detector.py   # Diff engine: extract, compare, classify
-│   ├── seller_scanner.py    # Proactive better seller detection
-│   ├── zone_store.py        # Zone management (SQLite: rules, groups, assignments)
-│   ├── alerter.py           # Rich console notifications
-│   ├── logger.py            # Python logging + SSE broadcaster
-│   └── web/
-│       ├── app.py           # FastAPI app + auth middleware
-│       ├── routes.py        # API routes + SSE + change history
-│       ├── templates/       # Jinja2 HTML (index, login)
-│       └── static/          # CSS, JS (dashboard frontend)
-├── data/
-│   ├── products.json        # Product cache (auto-generated)
-│   ├── sellers.json         # Seller list cache (auto-generated)
-│   ├── changes.db           # SQLite change history (auto-generated)
-│   └── zones.db             # SQLite zone management (auto-generated)
-├── config.json              # Runtime config
-├── config.example.json      # Template config
-├── pyproject.toml           # Dependencies
-├── requirements.txt         # Pip requirements
-├── Dockerfile
-├── docker-compose.yml
-├── .dockerignore
-├── .gitignore
-├── sync-session.sh          # Copy session ke Docker (bash)
-└── sync-session.ps1         # Copy session ke Docker (PowerShell)
-```
-
-### Tech Stack
-
-| Package | Fungsi |
-|---------|--------|
-| `scrapling[fetchers]` | Browser automation (Camoufox + Playwright) untuk login & anti-bot |
-| `httpx[http2]` | Async HTTP client untuk API calls |
-| `fastapi` + `uvicorn` | Web dashboard (async) |
-| `sse-starlette` | Server-Sent Events untuk realtime logs |
-| `jinja2` | Dashboard HTML templating |
-| `rich` | Colored CLI output, tables, prompts |
-| `pydantic` | Config validation & data models |
-| `cryptography` | Fernet encryption untuk session storage |
-| `aiosqlite` | Async SQLite untuk change detection storage |
-
-### Module Flow
-
-```
-main.py (CLI)
-  ├── auth.py (AuthManager)
-  │   ├── StealthyFetcher (browser login)
-  │   └── Fernet (session encryption)
-  ├── client.py (DigiflazzClient)
-  │   ├── httpx.AsyncClient (HTTP requests)
-  │   └── rate_limiter.py (token bucket)
-  ├── seller_optimizer.py (scoring & ranking + review bonus)
-  ├── product_updater.py (payloads & batch ops)
-  ├── product_manager.py (interactive menu + product/seller cache)
-  ├── product_monitor.py (scan/diagnose/resolve)
-  │   ├── change_detector.py (diff-based change detection)
-  │   │   └── change_store.py (SQLite: snapshots, changes)
-  │   ├── seller_scanner.py (proactive better seller detection)
-  │   └── zone_store.py (zone-aware seller selection)
-  ├── alerter.py (rich console output)
-  ├── logger.py (logging + SSE broadcast)
-  └── web/ (FastAPI dashboard)
 ```
 
 ---
@@ -953,37 +692,7 @@ Jika `preserveMaxPrice: true` (default):
 max_price baru = max(max_price lama, harga seller baru)
 ```
 Ini mencegah error `PRICE_EXCEEDS_MAX` di masa depan.
-
----
-
-## API Endpoints Digiflazz
-
-Base URL: `https://member.digiflazz.com/api/v1/buyer/product`
-
-| Method | Path | Deskripsi |
-|--------|------|-----------|
-| GET | `/category` | Daftar kategori |
-| GET | `/brand` | Daftar brand |
-| GET | `/type` | Daftar tipe |
-| GET | `/category/{id}/` | Produk per kategori (id=0 untuk semua, ~5.7MB) |
-| GET | `/closed` | Produk bermasalah (server-filtered, efisien) |
-| GET | `/seller/{productId}` | Daftar seller tersedia (~110KB) |
-| POST | `/` | Update produk single |
-| POST | `/update/multiple` | Batch update (max 20) |
-| POST | `/multiple/delete` | Batch delete (max 20) |
-| GET | `../account/balance` | Cek saldo (base path berbeda) |
-| GET | `../seller` | List semua seller dengan rating (base path berbeda) |
-| POST | `../favorite/seller/add/{id}` | Tambah seller ke favorit |
-| POST | `../favorite/seller/remove/{id}` | Hapus seller dari favorit |
-
-### Rate Limiting
-
-- Server limit: 120 req/min
-- Client limit: 100 req/min (safety margin)
-- Token bucket pattern dengan sliding window
-- Respects header `x-ratelimit-remaining` dari server
-- Pause otomatis jika server remaining < 5
-- Retry dengan exponential backoff: 2s, 4s, 8s (3 attempts)
+ngan exponential backoff: 2s, 4s, 8s (3 attempts)
 
 ---
 
@@ -1009,9 +718,3 @@ Edit `docker-compose.yml` port mapping atau `config.json` dashboard port.
 
 ### Deprecation warning dari Node.js
 Set environment variable: `NODE_OPTIONS=--no-deprecation`
-
-### Browser redirect ke seller-area bukan buyer-area
-Saat `open`, browser navigate explicit ke URL target setelah inject cookies. Jika masih redirect, coba:
-```bash
-python -m src.main open --url https://member.digiflazz.com/buyer-area/product
-```

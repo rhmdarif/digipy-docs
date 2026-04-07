@@ -29,16 +29,6 @@ Scoring digunakan dalam dua skenario utama:
 | **Auto-switch produk gangguan** | Seller saat ini nonaktif/bermasalah | Sistem otomatis mencari seller pengganti terbaik |
 | **Optimasi seller** | Pengguna meminta pencarian seller lebih baik | Membandingkan semua seller dan meranking berdasarkan skor |
 
-### File Terkait
-
-| File | Peran |
-|------|-------|
-| `src/seller_optimizer.py` | Implementasi filtering, scoring, dan ranking |
-| `src/config.py` | Model data (ScoringConfig, ScoringWeights, ScoredSeller, dll.) |
-| `src/product_monitor.py` | Konsumer scoring — memanggil `find_best_seller()` saat scan |
-| `src/product_updater.py` | Eksekusi hasil scoring — mengirim payload update ke API |
-| `config.json` | Konfigurasi semua parameter scoring |
-
 ---
 
 ## 2. Arsitektur & Alur Proses
@@ -55,7 +45,6 @@ Scoring digunakan dalam dua skenario utama:
                                  v
                     +---------------------------+
                     |  Fetch seller options      |
-                    |  GET /seller/{productId}   |
                     +------------+--------------+
                                  |
                                  v
@@ -93,17 +82,6 @@ Scoring digunakan dalam dua skenario utama:
                   terbaik          (skip)
 ```
 
-### Alur di Kode
-
-```python
-# Entry point utama (seller_optimizer.py:26-59)
-async def find_best_seller(product, allow_same_seller, ignore_price_ceiling):
-    raw = await client.get_seller_options(product.id)     # 1. Fetch dari API
-    filtered = _filter_sellers(raw, product)               # 2. Filter
-    ranked = _score_and_rank(filtered, product)            # 3. Score & Rank
-    return ranked[0] if ranked else None                   # 4. Return terbaik
-```
-
 ---
 
 ## 3. Tahap 1: Filtering (Pra-Scoring)
@@ -116,23 +94,11 @@ Digunakan untuk optimasi seller biasa. Tiga kriteria **wajib** dipenuhi:
 
 #### Kriteria 1: Status Aktif
 
-```python
-if s.get("status_sellerSku") != 1:
-    continue  # ELIMINASI: seller tidak aktif
-```
-
 - **Field:** `status_sellerSku`
 - **Syarat:** Harus bernilai `1` (aktif)
 - **Alasan:** Seller dengan status selain 1 sedang gangguan/maintenance, tidak bisa menerima transaksi
 
 #### Kriteria 2: Bukan Seller yang Di-block
-
-```python
-name = (s.get("seller") or "").lower()
-code = (s.get("seller_sku_code") or "").lower()
-if any(b.lower() in name or b.lower() in code for b in blocked):
-    continue  # ELIMINASI: seller di-block
-```
 
 - **Field:** `seller` (nama) dan `seller_sku_code` (kode SKU)
 - **Metode:** Substring matching, case-insensitive
@@ -140,12 +106,6 @@ if any(b.lower() in name or b.lower() in code for b in blocked):
 - **Alasan:** Memungkinkan pengguna mem-blacklist seller tertentu yang memiliki track record buruk
 
 #### Kriteria 3: Price Ceiling (Batas Harga Maksimum)
-
-```python
-max_allowed = current_price * (1 + max_increase / 100)
-if current_price > 0 and s.get("price", 0) > max_allowed:
-    continue  # ELIMINASI: harga terlalu mahal
-```
 
 - **Formula:** `Harga_Maks = Harga_Saat_Ini x (1 + maxPriceIncreasePercent / 100)`
 - **Default:** Maksimum 10% kenaikan harga
@@ -201,16 +161,6 @@ Dengan bobot default:
 
 **Bobot: 40%** — Faktor dengan pengaruh terbesar.
 
-```python
-def _score_price(self, price, min_price):
-    if not price or price <= 0 or not min_price or min_price <= 0:
-        return 0                              # Harga tidak valid
-    if price == min_price:
-        return 100                            # Harga termurah = skor sempurna
-    diff = ((price - min_price) / min_price) * 100
-    return max(0, round(100 - diff))          # Skor turun seiring selisih %
-```
-
 #### Formula
 
 ```
@@ -240,12 +190,6 @@ Scoring harga menggunakan perbandingan **relatif** terhadap harga termurah, buka
 
 **Bobot: 30%** — Faktor kedua terbesar.
 
-```python
-def _score_connection_type(self, conn_type):
-    scores = self.scoring.connection_type_scores
-    return scores.get(conn_type or "", scores.get("", 0))
-```
-
 #### Nilai Default
 
 | Tipe Koneksi | Skor | Deskripsi |
@@ -264,24 +208,6 @@ Gap skor 30 poin (100 vs 70) mencerminkan bahwa H2H masih layak digunakan, tetap
 ### 4.4 Faktor 3: SLA Score (Service Level Agreement)
 
 **Bobot: 20%**
-
-```python
-def _score_sla(self, sla_string):
-    if not sla_string:
-        return 0
-    match = re.search(r"H\+(\d+)", sla_string, re.IGNORECASE)
-    if not match:
-        return 0
-    key = f"H+{match.group(1)}"
-    return self.scoring.sla_scores.get(key, 0)
-```
-
-#### Parsing SLA
-
-SLA diekstrak dari field `seller_details.sla` menggunakan regex `H\+(\d+)`. Contoh:
-- `"H+0"` → match, key = `"H+0"`
-- `"Proses H+1 jam"` → match, key = `"H+1"`
-- `""` atau `null` → tidak match, skor = 0
 
 #### Nilai Default
 
@@ -302,15 +228,6 @@ Penurunan dari H+0 (100) ke H+1 (60) sangat signifikan (-40 poin) karena:
 ### 4.5 Faktor 4: Stock Score (Ketersediaan Stok)
 
 **Bobot: 10%** — Faktor dengan pengaruh terkecil.
-
-```python
-def _score_stock(self, seller):
-    if seller.get("unlimited_stock"):
-        return 100    # Stok unlimited
-    if (seller.get("stock") or 0) > 0:
-        return 100    # Ada stok
-    return 0          # Stok habis
-```
 
 #### Nilai
 
@@ -335,13 +252,6 @@ Scoring stok bersifat **biner** karena:
 
 ### 4.6 Bonus: Preferred Sellers
 
-```python
-if self.scoring.preferred_sellers:
-    seller_name = (s.get("seller") or "").lower()
-    if any(p.lower() in seller_name for p in self.scoring.preferred_sellers):
-        total += 20
-```
-
 #### Mekanisme
 
 - **Nilai:** +20 poin flat (di luar skala 0-100 per faktor)
@@ -361,34 +271,15 @@ Bonus 20 poin cukup signifikan untuk menggeser ranking:
 
 ### 5.1 Sorting
 
-```python
-scored.sort(key=lambda x: x.score, reverse=True)
-```
-
 Semua seller yang sudah di-score diurutkan **descending** (skor tertinggi = rank 1).
 
 ### 5.2 Pembulatan Skor
-
-```python
-score = round(total * 10) / 10  # Pembulatan ke 1 desimal
-```
 
 Skor dibulatkan ke **1 angka desimal** untuk menghindari floating-point noise. Contoh: `82.00000000001` → `82.0`
 
 ### 5.3 Validasi Seller Terbaik
 
-Setelah ranking, dilakukan pengecekan apakah seller terbaik **sama** dengan seller saat ini:
-
-```python
-if not allow_same_seller:
-    best = ranked[0].seller
-    if (
-        best.id == product.seller_sku_id                              # ID sama
-        or best.seller_sku_code == product.seller_sku_code            # SKU code sama
-        or (best.seller == product.seller and best.seller != "-")     # Nama sama (bukan kosong)
-    ):
-        return None  # Skip — tidak perlu switch
-```
+Setelah ranking, dilakukan pengecekan apakah seller terbaik **sama** dengan seller saat ini.
 
 **Alasan:** Jika seller terbaik ternyata sama dengan yang sudah terpasang, tidak ada alasan untuk melakukan switch. Return `None` berarti produk sudah optimal.
 
@@ -585,22 +476,3 @@ Urutan ini mencerminkan bahwa dalam bisnis reselling digital:
 4. Harus **tersedia** (stock) — biasanya sudah terjamin oleh filter status aktif
 
 ---
-
-## 9. Referensi Kode Sumber
-
-| Komponen | File | Baris |
-|----------|------|:-----:|
-| Class `SellerOptimizer` | `src/seller_optimizer.py` | 20-181 |
-| `find_best_seller()` — entry point | `src/seller_optimizer.py` | 26-59 |
-| `_filter_sellers()` — filter normal | `src/seller_optimizer.py` | 86-104 |
-| `_filter_sellers_basic()` — filter gangguan | `src/seller_optimizer.py` | 61-74 |
-| `_score_and_rank()` — scoring + ranking | `src/seller_optimizer.py` | 106-152 |
-| `_score_price()` — skor harga | `src/seller_optimizer.py` | 154-160 |
-| `_score_connection_type()` — skor koneksi | `src/seller_optimizer.py` | 162-164 |
-| `_score_sla()` — skor SLA | `src/seller_optimizer.py` | 166-173 |
-| `_score_stock()` — skor stok | `src/seller_optimizer.py` | 175-179 |
-| Model `ScoringConfig` | `src/config.py` | 51-65 |
-| Model `ScoringWeights` | `src/config.py` | 42-48 |
-| Model `ScoredSeller` | `src/config.py` | 188-192 |
-| `diagnose_product()` — diagnosis gangguan | `src/product_monitor.py` | 320-333 |
-| `_resolve_unhealthy_product()` — penggunaan scoring | `src/product_monitor.py` | 203-226 |
